@@ -5,9 +5,18 @@
  */
 package org.fcrepo.upgrade.utils;
 
+import static org.apache.jena.rdf.model.ResourceFactory.createProperty;
 import static org.fcrepo.upgrade.utils.RdfConstants.ACCESS_CONTROL;
+import static org.fcrepo.upgrade.utils.RdfConstants.ACL_ACCESS_TO;
+import static org.fcrepo.upgrade.utils.RdfConstants.ACL_AGENT_CLASS;
+import static org.fcrepo.upgrade.utils.RdfConstants.ACL_AGENT_GROUP;
+import static org.fcrepo.upgrade.utils.RdfConstants.ACL_DEFAULT;
+import static org.fcrepo.upgrade.utils.RdfConstants.ACL_NS;
 import static org.fcrepo.upgrade.utils.RdfConstants.AUTHORIZATION;
 import static org.fcrepo.upgrade.utils.RdfConstants.FEDORA_LAST_MODIFIED_DATE;
+import static org.fcrepo.upgrade.utils.RdfConstants.FOAF_AGENT;
+import static org.fcrepo.upgrade.utils.RdfConstants.VCARD_GROUP;
+import static org.fcrepo.upgrade.utils.RdfConstants.VCARD_HAS_MEMBER;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -23,11 +32,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
+import org.apache.jena.rdf.model.RDFNode;
 import org.apache.jena.riot.Lang;
 import org.apache.jena.vocabulary.RDF;
 import org.fcrepo.upgrade.utils.f6.RdfUtil;
@@ -162,6 +173,125 @@ public class F47ToF5UpgradeManagerTest {
     }
 
     @Test
+    public void testUpgradeIgnoresNonRdfFilesInAclDirectory() throws Exception {
+        final File input = copyOfExport("4.7.5-export");
+        // Only RDF can be an authorization; this used to be parsed as Turtle and abort the upgrade
+        Files.writeString(input.toPath().resolve("rest/acl/notes.binary"), "{\"not\": \"turtle\"}\n");
+
+        final File output = upgrade(input);
+
+        assertEquals(List.of("user1", "user2"), container1AclAgents(output));
+    }
+
+    @Test
+    public void testUpgradeIgnoresOldVersionsOfAuthorizations() throws Exception {
+        final File input = copyOfExport("4.7.5-export");
+        // An old version of an authorization must not grant access again in the migrated ACL
+        addAuthorizationVersion(input, "authZ1", "version.20190101000000", "2019-01-01T00:00:00.000Z",
+                                "revoked-user");
+
+        final File output = upgrade(input);
+
+        assertEquals(List.of("user1", "user2"), container1AclAgents(output));
+    }
+
+    @Test
+    public void testUpgradeConvertsFedora4WebacAgentsAndGroups() throws Exception {
+        final File input = copyOfExport("4.7.5-export");
+        final var authorization = input.toPath().resolve("rest/acl/authZ1.ttl");
+        Files.writeString(authorization, Files.readString(authorization).replace(
+                "        ns001:mode             ns001:Read ;\n",
+                "        ns001:mode             ns001:Read ;\n" +
+                "        ns001:agent            foaf:Agent ;\n" +
+                "        ns001:agentClass       <http://localhost:8080/rest/group1> ;\n" +
+                "        ns001:agentClass       <http://localhost:8080/rest/missing-group> ;\n" +
+                "        ns001:agentClass       <https://other.example.org/rest/group1> ;\n"));
+        Files.writeString(input.toPath().resolve("rest/group1.ttl"), String.join("\n",
+                "@prefix fedora: <http://fedora.info/definitions/v4/repository#> .",
+                "@prefix ldp: <http://www.w3.org/ns/ldp#> .",
+                "@prefix foaf: <http://xmlns.com/foaf/0.1/> .",
+                "<http://localhost:8080/rest/group1> a fedora:Container, fedora:Resource, ldp:RDFSource, ldp:Container,",
+                "        foaf:Group ;",
+                "    foaf:member \"user3\", \"user4\" ;",
+                "    fedora:hasParent <http://localhost:8080/rest/> ."));
+
+        final File output = upgrade(input);
+
+        final var acl = RdfUtil.parseRdf(Path.of(output.toString(), "rest/container1/fcr%3Aacl.ttl"), Lang.TTL);
+        // Everyone, and a group in the repository, keep their meaning; anything Fedora 4 ignored stays as it was
+        assertEquals(List.of("user1", "user2"), container1AclAgents(output));
+        assertEquals(List.of("http://localhost:8080/rest/missing-group", FOAF_AGENT.getURI(),
+                             "https://other.example.org/rest/group1"),
+                     sortedUris(acl.listObjectsOfProperty(ACL_AGENT_CLASS).toList()));
+        assertEquals(List.of("http://localhost:8080/rest/group1"),
+                     sortedUris(acl.listObjectsOfProperty(ACL_AGENT_GROUP).toList()));
+        // Fedora 4 applied the ACL to container1's descendants too, which Fedora 5+ does only with acl:default
+        assertEquals(List.of("http://localhost:8080/rest/container1"),
+                     sortedUris(acl.listObjectsOfProperty(ACL_DEFAULT).toList()).stream().distinct()
+                                   .collect(Collectors.toList()));
+        assertEquals(acl.listSubjectsWithProperty(ACL_ACCESS_TO).toSet(),
+                     acl.listSubjectsWithProperty(ACL_DEFAULT).toSet());
+
+        final var group = RdfUtil.parseRdf(Path.of(output.toString(), "rest/group1.ttl"), Lang.TTL);
+        final var groupResource = group.createResource("http://localhost:8080/rest/group1");
+        assertTrue(group.contains(groupResource, RDF.type, VCARD_GROUP));
+        assertEquals(List.of("user3", "user4"), group.listObjectsOfProperty(groupResource, VCARD_HAS_MEMBER).toList()
+                                                     .stream().map(member -> member.asLiteral().getString())
+                                                     .sorted().collect(Collectors.toList()));
+    }
+
+    private static List<String> sortedUris(final List<RDFNode> nodes) {
+        return nodes.stream().map(node -> node.asResource().getURI()).sorted().collect(Collectors.toList());
+    }
+
+    private File copyOfExport(final String name) throws IOException {
+        final File copy = tempFolder.newFolder();
+        FileUtils.copyDirectory(new File(TARGET_DIR + "/test-classes/" + name), copy);
+        return copy;
+    }
+
+    private File upgrade(final File input) throws Exception {
+        final File output = tempFolder.newFolder();
+        final var config = new Config();
+        config.setSourceVersion(FedoraVersion.V_4_7_5);
+        config.setTargetVersion(FedoraVersion.V_5);
+        config.setInputDir(input);
+        config.setOutputDir(output);
+        UpgradeManagerFactory.create(config).start();
+        return output;
+    }
+
+    /**
+     * Adds an old version of an authorization in the ACL at rest/acl, granting access to an agent the current
+     * authorization does not
+     */
+    private void addAuthorizationVersion(final File export, final String authorization, final String label,
+                                         final String created, final String agent) throws IOException {
+        final var acl = export.toPath().resolve("rest/acl");
+        final var uri = "http://localhost:8080/rest/acl/" + authorization;
+        final var mementoUri = uri + "/fcr:versions/" + label;
+        final var current = Files.readString(acl.resolve(authorization + ".ttl"));
+        final var versions = acl.resolve(authorization).resolve("fcr%3Aversions");
+        Files.createDirectories(versions);
+        Files.writeString(versions.resolve(label + ".ttl"),
+                          current.replace("<" + uri + ">", "<" + mementoUri + ">")
+                                 .replace("\"user1\"", "\"" + agent + "\""));
+        Files.writeString(acl.resolve(authorization).resolve("fcr%3Aversions.ttl"), String.join("\n",
+                "@prefix fedora: <http://fedora.info/definitions/v4/repository#> .",
+                "<" + uri + "> fedora:hasVersion <" + mementoUri + "> .",
+                "<" + mementoUri + "> fedora:hasVersionLabel \"" + label + "\" ;",
+                "    fedora:created \"" + created + "\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."));
+    }
+
+    private List<String> container1AclAgents(final File output) {
+        final var model = RdfUtil.parseRdf(Path.of(output.toString(), "rest/container1/fcr%3Aacl.ttl"), Lang.TTL);
+        return model.listObjectsOfProperty(createProperty(ACL_NS + "agent")).toList().stream()
+                    .map(agent -> agent.asLiteral().getString())
+                    .sorted()
+                    .collect(Collectors.toList());
+    }
+
+    @Test
     public void testUpgradeWithNTriples() throws Exception {
         //prepare
         final File tmpDir = tempFolder.newFolder();
@@ -272,6 +402,72 @@ public class F47ToF5UpgradeManagerTest {
         assertEquals("The subject should be be the acl: ",
                      "http://localhost:8080/rest/container1/fcr:acl",
                      lastModifiedStatement.getSubject().getURI());
+    }
+
+    /**
+     * A copy of the 4.7.5 export whose current binary is a symbolic link to its content in a separate "store".
+     */
+    private File exportWithLinkedBinary(final File tmpDir) throws IOException {
+        final File input = new File(tmpDir, "input");
+        FileUtils.copyDirectory(new File(TARGET_DIR + "/test-classes/4.7.5-export"), input);
+        final Path binary = input.toPath().resolve("rest/container1/testbinary.binary");
+        final Path stored = tmpDir.toPath().resolve("store/testbinary-content");
+        Files.createDirectories(stored.getParent());
+        Files.move(binary, stored);
+        Files.createSymbolicLink(binary, stored.toAbsolutePath());
+        return input;
+    }
+
+    private Config linkBinariesConfig(final File input, final File output) {
+        final var config = new Config();
+        config.setSourceVersion(FedoraVersion.V_4_7_5);
+        config.setTargetVersion(FedoraVersion.V_5);
+        config.setInputDir(input);
+        config.setOutputDir(output);
+        config.setLinkBinaries(true);
+        return config;
+    }
+
+    @Test
+    public void testUpgradeLinkBinaries() throws Exception {
+        final File tmpDir = tempFolder.newFolder();
+        final File input = exportWithLinkedBinary(tmpDir);
+        final File output = new File(tmpDir, "output");
+        output.mkdir();
+
+        UpgradeManagerFactory.create(linkBinariesConfig(input, output)).start();
+
+        // A symbolic link stays a link to the same content
+        final Path linked = output.toPath().resolve("rest/container1/testbinary.binary");
+        assertTrue(Files.isSymbolicLink(linked));
+        assertEquals(Files.readSymbolicLink(input.toPath().resolve("rest/container1/testbinary.binary")),
+                Files.readSymbolicLink(linked));
+        // A regular file (an old version's content) is hard linked rather than copied
+        final Path version = output.toPath().resolve(
+                "rest/container1/testbinary/fcr%3Aversions/20201015053717.binary");
+        assertTrue(Files.isRegularFile(version, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Files.getAttribute(input.toPath().resolve(
+                        "rest/container1/testbinary/fcr%3Aversions/version.20201014223717.binary"), "unix:ino"),
+                Files.getAttribute(version, "unix:ino"));
+        // RDF and headers are still upgraded
+        assertTrue(new File(output, "rest/container1/testbinary/fcr%3Ametadata.ttl").exists());
+        assertTrue(new File(output, "rest/container1/testbinary.binary.headers").exists());
+    }
+
+    @Test
+    public void testUpgradeLinkBinariesSkipsBrokenLink() throws Exception {
+        final File tmpDir = tempFolder.newFolder();
+        final File input = exportWithLinkedBinary(tmpDir);
+        Files.delete(tmpDir.toPath().resolve("store/testbinary-content"));
+        final File output = new File(tmpDir, "output");
+        output.mkdir();
+
+        UpgradeManagerFactory.create(linkBinariesConfig(input, output)).start();
+
+        // The broken link is reported (as a stack trace) and not reproduced
+        final Path linked = output.toPath().resolve("rest/container1/testbinary.binary");
+        assertFalse(Files.exists(linked, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertTrue(new File(output, "rest/container1/testbinary/fcr%3Ametadata.ttl").exists());
     }
 
     @Test

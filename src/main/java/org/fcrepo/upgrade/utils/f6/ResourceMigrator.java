@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -40,6 +41,8 @@ import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.Property;
 import org.apache.jena.riot.Lang;
 import org.apache.jena.vocabulary.RDF;
+import io.ocfl.api.OcflRepository;
+import io.ocfl.api.exception.CorruptObjectException;
 import org.fcrepo.storage.ocfl.InteractionModel;
 import org.fcrepo.storage.ocfl.OcflObjectSession;
 import org.fcrepo.storage.ocfl.OcflObjectSessionFactory;
@@ -74,6 +77,7 @@ public class ResourceMigrator {
     private static final String FCR_ACL_ID = "fcr:acl";
 
     private final OcflObjectSessionFactory objectSessionFactory;
+    private final OcflRepository ocflRepo;
     private final ObjectMapper objectMapper;
     private final Lang srcRdfLang;
     private final String srcRdfExt;
@@ -81,12 +85,33 @@ public class ResourceMigrator {
     private final String baseUri;
     private final Set<String> archivalGroupRdfTypes;
 
+    // Archival groups without Fedora versions are written in one OCFL session each, committed as a single version
+    // once the whole group has been migrated
+    private final Map<String, StagedArchivalGroup> stagedArchivalGroups = new ConcurrentHashMap<>();
+
+    // Archival groups a resource of which failed to migrate. The rest of such a group is skipped and the group is
+    // not committed, so it is never migrated in part.
+    private final Set<String> failedArchivalGroups = ConcurrentHashMap.newKeySet();
+
     /**
      * @param config the migration configuration
      * @param objectSessionFactory the OCFL object session factory
      */
     public ResourceMigrator(final Config config,
                             final OcflObjectSessionFactory objectSessionFactory) {
+        this(config, objectSessionFactory, null);
+    }
+
+    /**
+     * @param config the migration configuration
+     * @param objectSessionFactory the OCFL object session factory
+     * @param ocflRepo the OCFL repository the session factory writes to, used to remove objects whose creation an
+     *                 earlier migration did not finish; may be null
+     */
+    public ResourceMigrator(final Config config,
+                            final OcflObjectSessionFactory objectSessionFactory,
+                            final OcflRepository ocflRepo) {
+        this.ocflRepo = ocflRepo;
         this.objectSessionFactory = objectSessionFactory;
         this.objectMapper = new ObjectMapper();
 
@@ -111,7 +136,7 @@ public class ResourceMigrator {
         LOGGER.debug("Resource info: {}", info);
 
         try {
-            if (!containsResource(info.getFullId())) {
+            if (!isMigrated(info)) {
                 switch (info.getType()) {
                     case BINARY:
                         migrateBinary(info);
@@ -127,6 +152,12 @@ public class ResourceMigrator {
                 }
             } else {
                 LOGGER.info("Skipping {} because it has already been migrated", info.getFullId());
+                // Its children must still be migrated as members of the group if it is an archival group, which
+                // is otherwise only found out by migrating it
+                if (info.getType() == ResourceInfo.Type.CONTAINER && info.getArchivalGroupId() == null
+                        && isStoredAsArchivalGroup(info.getFullId())) {
+                    info.setArchivalGroupId(info.getFullId());
+                }
             }
 
             if (info.getType() == ResourceInfo.Type.CONTAINER) {
@@ -138,6 +169,8 @@ public class ResourceMigrator {
             }
         } catch (RuntimeException e) {
             LOGGER.info("Failed to migration resource {}. Rolling back...", info.getFullId());
+            // Any resource of a staged archival group that fails discards the whole group
+            abortArchivalGroup(info.getArchivalGroupId() != null ? info.getArchivalGroupId() : info.getFullId());
             deleteObject(info.getFullId());
             throw e;
         }
@@ -152,6 +185,21 @@ public class ResourceMigrator {
 
     private void migrateContainer(final ResourceInfo info) {
         final var containerDir = info.getInnerDirectory();
+        final var currentRdf = readRdf(info.getOuterDirectory().resolve(rdfFile(info.getNameEncoded())));
+
+        // Decide once, from the current state, for every version: an OCFL object cannot switch between
+        // being an archival group and not being one from one version to the next
+        final boolean isArchivalGroup = checkForArchivalGroup(info, currentRdf);
+        if (isArchivalGroup) {
+            info.setArchivalGroupId(info.getFullId());
+            // Committing each resource of the group as its own version would give the object one version per
+            // resource, each holding a full copy of an ever larger inventory, and make every write slower than the
+            // last. Without Fedora versions to preserve, write the whole group in one session and commit it once.
+            if (!hasVersionsBelow(containerDir)) {
+                stagedArchivalGroups.put(info.getFullId(),
+                        new StagedArchivalGroup(objectSessionFactory.newSession(info.getFullId())));
+            }
+        }
 
         Instant lastVersionUpdate = null;
 
@@ -164,45 +212,126 @@ public class ResourceMigrator {
                 lastVersionUpdate = RdfUtil.getDateValue(FEDORA_LAST_MODIFIED_DATE, rdf);
                 final var mementoInstant = parseMemento(version);
 
-                migrateContainerVersion(info, containerDir, rdf, mementoInstant);
+                migrateContainerVersion(info, containerDir, rdf, mementoInstant, isArchivalGroup);
             }
         }
 
-        final var rdf = readRdf(info.getOuterDirectory().resolve(rdfFile(info.getNameEncoded())));
-        final var currentUpdate = getInstantPropertyFromRdf(info.getFullId(), FEDORA_LAST_MODIFIED_DATE, rdf,
+        final var currentUpdate = getInstantPropertyFromRdf(info.getFullId(), FEDORA_LAST_MODIFIED_DATE, currentRdf,
                                                             Instant.now());
         // only migrate the state if it's different from the most recent memento
         if (lastVersionUpdate == null || !lastVersionUpdate.equals(currentUpdate)) {
-            migrateContainerVersion(info, containerDir, rdf, currentUpdate);
+            migrateContainerVersion(info, containerDir, currentRdf, currentUpdate, isArchivalGroup);
         }
     }
 
     private void migrateContainerVersion(final ResourceInfo info,
                                          final Path containerDir,
                                          final Model rdf,
-                                         final Instant timestamp) {
+                                         final Instant timestamp,
+                                         final boolean isArchivalGroup) {
         final var interactionModel = identifyInteractionModel(info.getFullId(), rdf);
-        final boolean isArchivalGroup = checkForArchivalGroup(info, rdf);
 
         final var headers = createContainerHeaders(info, interactionModel, rdf, isArchivalGroup);
+        final var sessionId = getIdForSession(headers, info.getFullId());
 
-        // Set this after creating headers since we don't record the id on the archival group itself
-        if (isArchivalGroup) {
-            info.setArchivalGroupId(info.getFullId());
-        }
-
-        doInSession(getIdForSession(headers, info.getFullId()), session -> {
+        writeInSession(sessionId, timestamp, session -> {
             final var isFirst = !session.containsResource(info.getFullId());
 
             session.versionCreationTimestamp(timestamp.atOffset(ZoneOffset.UTC));
             session.writeResource(headers, writeRdf(rdf));
 
             if (isFirst && hasAcl(containerDir)) {
-                migrateAcl(info.getFullId(), headers.getArchivalGroupId(), containerDir, session);
+                // An archival group's own ACL is a member of that archival group
+                final var aclArchivalGroupId = isArchivalGroup ? info.getFullId() : headers.getArchivalGroupId();
+                migrateAcl(info.getFullId(), aclArchivalGroupId, containerDir, session);
             }
-
-            session.commit();
         });
+    }
+
+    /**
+     * Commits an archival group that was written in one session as a single version, dated by its latest
+     * resource. Called once all of the group has been migrated; does nothing if the group was not staged.
+     *
+     * @param archivalGroupId the id of the archival group
+     * @throws IllegalStateException if a resource of the group failed to migrate, so the group was not committed
+     */
+    public void commitArchivalGroup(final String archivalGroupId) {
+        if (failedArchivalGroups.remove(archivalGroupId)) {
+            throw new IllegalStateException("Archival group " + archivalGroupId +
+                    " was not migrated because one of its resources failed");
+        }
+        final var staged = stagedArchivalGroups.remove(archivalGroupId);
+        if (staged == null) {
+            return;
+        }
+        final var session = staged.session;
+        try {
+            if (staged.latest.isAfter(Instant.EPOCH)) {
+                session.versionCreationTimestamp(staged.latest.atOffset(ZoneOffset.UTC));
+            }
+            session.commit();
+        } catch (RuntimeException e) {
+            session.abort();
+            throw new RuntimeException("Failed to commit archival group " + archivalGroupId, e);
+        } finally {
+            session.close();
+        }
+    }
+
+    /**
+     * Runs the writes of one resource version in its session: the session of the archival group it belongs to if
+     * that group is staged, otherwise a new session that is committed at once.
+     */
+    private void writeInSession(final String sessionId, final Instant timestamp,
+                                final Consumer<OcflObjectSession> writes) {
+        if (failedArchivalGroups.contains(sessionId)) {
+            LOGGER.warn("Skipping a resource of archival group {} because another of its resources failed",
+                        sessionId);
+            return;
+        }
+        final var staged = stagedArchivalGroups.get(sessionId);
+        if (staged == null) {
+            doInSession(sessionId, session -> {
+                writes.accept(session);
+                session.commit();
+            });
+            return;
+        }
+        try {
+            writes.accept(staged.session);
+            if (timestamp.isAfter(staged.latest)) {
+                staged.latest = timestamp;
+            }
+        } catch (RuntimeException e) {
+            abortArchivalGroup(sessionId);
+            throw new RuntimeException("Failed to migrate a resource of archival group " + sessionId, e);
+        }
+    }
+
+    /**
+     * Discards everything written to a staged archival group and fails the rest of it.
+     */
+    private void abortArchivalGroup(final String archivalGroupId) {
+        final var staged = stagedArchivalGroups.remove(archivalGroupId);
+        if (staged != null) {
+            failedArchivalGroups.add(archivalGroupId);
+            try {
+                staged.session.abort();
+            } finally {
+                staged.session.close();
+            }
+        }
+    }
+
+    private boolean hasVersionsBelow(final Path directory) {
+        if (!Files.isDirectory(directory)) {
+            return false;
+        }
+        try (final var paths = Files.walk(directory)) {
+            return paths.anyMatch(path -> Files.isDirectory(path) && FCR_VERSIONS.equals(path.getFileName().toString()));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private String getIdForSession(ResourceHeaders headers, String fullId) {
@@ -290,7 +419,9 @@ public class ResourceMigrator {
                              final ResourceHeaders descHeaders,
                              final Model rdf,
                              final Instant timestamp) {
-        doInSession(getIdForSession(contentHeaders, fullId), session -> {
+        final var sessionId = getIdForSession(contentHeaders, fullId);
+
+        writeInSession(sessionId, timestamp, session -> {
             final var isFirst = !session.containsResource(fullId);
             final String archivalGroupId = contentHeaders.getArchivalGroupId();
 
@@ -301,8 +432,6 @@ public class ResourceMigrator {
             if (isFirst && hasAcl(binaryDir)) {
                 migrateAcl(fullId, archivalGroupId, binaryDir, session);
             }
-
-            session.commit();
         });
     }
 
@@ -319,9 +448,38 @@ public class ResourceMigrator {
         }
     }
 
-    private boolean containsResource(final String fullId) {
-        try (final var session = objectSessionFactory.newSession(fullId)) {
+    /**
+     * A migration that was killed while it was storing a new OCFL object leaves the object without its root
+     * inventory. Such an object cannot be read, added to or deleted through a session, so the resource could never
+     * be migrated. It holds nothing that was committed: remove it, so that the resource is migrated again.
+     */
+    private boolean isMigrated(final ResourceInfo info) {
+        final var fullId = info.getFullId();
+        try {
+            // A member of an archival group is stored in the group's OCFL object, not in one of its own
+            return containsResource(info.getArchivalGroupId() != null ? info.getArchivalGroupId() : fullId, fullId);
+        } catch (CorruptObjectException e) {
+            // A member of an archival group is stored in the group's object, which is the group's to remove
+            final var ownsObject = info.getArchivalGroupId() == null || info.getArchivalGroupId().equals(fullId);
+            if (ocflRepo == null || !ownsObject) {
+                throw e;
+            }
+            LOGGER.warn("Removing the OCFL object of {}, which an interrupted migration left incomplete ({}), "
+                    + "and migrating the resource again", fullId, e.getMessage());
+            ocflRepo.purgeObject(fullId);
+            return false;
+        }
+    }
+
+    private boolean containsResource(final String objectId, final String fullId) {
+        try (final var session = objectSessionFactory.newSession(objectId)) {
             return session.containsResource(fullId);
+        }
+    }
+
+    private boolean isStoredAsArchivalGroup(final String fullId) {
+        try (final var session = objectSessionFactory.newSession(fullId)) {
+            return session.readHeaders(fullId).isArchivalGroup();
         }
     }
 
@@ -459,8 +617,15 @@ public class ResourceMigrator {
     }
 
     private boolean checkForArchivalGroup(final ResourceInfo info, final Model rdf) {
-        // False if no AG types configured, or if the resource is already in an AG
-        if (archivalGroupRdfTypes == null || archivalGroupRdfTypes.isEmpty() || info.getArchivalGroupId() != null) {
+        if (archivalGroupRdfTypes == null || archivalGroupRdfTypes.isEmpty()) {
+            return false;
+        }
+        // A resource recorded as its own archival group (e.g. resumed from a resource info file) still is one
+        if (info.getFullId().equals(info.getArchivalGroupId())) {
+            return true;
+        }
+        // False if the resource is already in an AG, since AGs cannot be nested
+        if (info.getArchivalGroupId() != null) {
             return false;
         }
 
@@ -471,6 +636,19 @@ public class ResourceMigrator {
             }
         }
         return false;
+    }
+
+    /**
+     * The open session of an archival group being written as a single version, and the latest timestamp of its
+     * resources, which dates that version
+     */
+    private static class StagedArchivalGroup {
+        private final OcflObjectSession session;
+        private Instant latest = Instant.EPOCH;
+
+        StagedArchivalGroup(final OcflObjectSession session) {
+            this.session = session;
+        }
     }
 
     private void doInSession(final String fullId, final Consumer<OcflObjectSession> runnable) {
@@ -536,10 +714,12 @@ public class ResourceMigrator {
                                                    final InteractionModel interactionModel,
                                                    final Model rdf,
                                                    final boolean isArchivalGroup) {
-        final var headers = createCommonHeaders(info.getParentId(), info.getFullId(), info.getArchivalGroupId(),
+        // The id is not recorded on the archival group itself, only on its members
+        final var archivalGroupId = isArchivalGroup ? null : info.getArchivalGroupId();
+        final var headers = createCommonHeaders(info.getParentId(), info.getFullId(), archivalGroupId,
                 interactionModel, rdf);
         headers.withArchivalGroup(isArchivalGroup);
-        headers.withObjectRoot(info.getArchivalGroupId() == null);
+        headers.withObjectRoot(archivalGroupId == null);
         return headers.build();
     }
 

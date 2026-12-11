@@ -42,6 +42,8 @@ public class Config {
     private boolean forceWindowsMode = false;
     private Path resourceInfoFile;
     private boolean skipAcls = false;
+    private boolean linkBinaries = false;
+    private boolean requireEmptyOutput = false;
     private String archivalGroupRdfTypes;
 
     // S3 Options
@@ -49,6 +51,10 @@ public class Config {
     private String s3Region;
     private String s3Endpoint;
     private boolean s3PathStyleAccess;
+    public static final int DEFAULT_S3_MAX_CONNECTIONS = 200;
+    public static final int DEFAULT_S3_CONNECTION_ACQUISITION_TIMEOUT_SECONDS = 600;
+    private int s3MaxConnections = DEFAULT_S3_MAX_CONNECTIONS;
+    private int s3ConnectionAcquisitionTimeoutSeconds = DEFAULT_S3_CONNECTION_ACQUISITION_TIMEOUT_SECONDS;
     private String s3AccessKey;
     private String s3SecretKey;
     private String s3Bucket;
@@ -272,6 +278,38 @@ public class Config {
     }
 
     /**
+     * @return true if binary content should be linked into the output rather than copied
+     */
+    public boolean isLinkBinaries() {
+        return linkBinaries;
+    }
+
+    /**
+     * @param linkBinaries true if binary content should be linked into the output rather than copied: a symbolic
+     *                     link is reproduced as a symbolic link to the same target, and a regular file is hard
+     *                     linked (or copied, where the output is on another file system)
+     */
+    public void setLinkBinaries(final boolean linkBinaries) {
+        this.linkBinaries = linkBinaries;
+    }
+
+    /**
+     * @return true if a migration to 6+ should fail when the OCFL storage root already holds objects
+     */
+    public boolean isRequireEmptyOutput() {
+        return requireEmptyOutput;
+    }
+
+    /**
+     * @param requireEmptyOutput true if a migration to 6+ should fail, before migrating anything, when the OCFL
+     *                           storage root already holds objects. A resource that is already there is otherwise
+     *                           skipped, whatever its content.
+     */
+    public void setRequireEmptyOutput(final boolean requireEmptyOutput) {
+        this.requireEmptyOutput = requireEmptyOutput;
+    }
+
+    /**
      * @return RDF types that identify Archival Groups, comma separated
      */
     public String getArchivalGroupRdfTypes() {
@@ -339,6 +377,34 @@ public class Config {
      */
     public void setS3PathStyleAccess(final boolean s3PathStyleAccess) {
         this.s3PathStyleAccess = s3PathStyleAccess;
+    }
+
+    /**
+     * @return the most connections to S3 open at once
+     */
+    public int getS3MaxConnections() {
+        return s3MaxConnections;
+    }
+
+    /**
+     * @param s3MaxConnections the most connections to S3 open at once
+     */
+    public void setS3MaxConnections(final int s3MaxConnections) {
+        this.s3MaxConnections = s3MaxConnections;
+    }
+
+    /**
+     * @return how long, in seconds, a request to S3 waits for a free connection before it fails
+     */
+    public int getS3ConnectionAcquisitionTimeoutSeconds() {
+        return s3ConnectionAcquisitionTimeoutSeconds;
+    }
+
+    /**
+     * @param seconds how long a request to S3 waits for a free connection before it fails
+     */
+    public void setS3ConnectionAcquisitionTimeoutSeconds(final int seconds) {
+        this.s3ConnectionAcquisitionTimeoutSeconds = seconds;
     }
 
     /**
@@ -426,10 +492,14 @@ public class Config {
                 ", fedoraUserAddress='" + fedoraUserAddress + '\'' +
                 ", forceWindowsMode=" + forceWindowsMode +
                 ", skipAcls=" + skipAcls +
+                ", linkBinaries=" + linkBinaries +
+                ", requireEmptyOutput=" + requireEmptyOutput +
                 ", writeToS3=" + writeToS3 +
                 ", s3Region='" + s3Region + '\'' +
                 ", s3Endpoint='" + s3Endpoint + '\'' +
                 ", s3PathStyleAccess=" + s3PathStyleAccess +
+                ", s3MaxConnections=" + s3MaxConnections +
+                ", s3ConnectionAcquisitionTimeoutSeconds=" + s3ConnectionAcquisitionTimeoutSeconds +
                 ", s3Bucket=" + s3Bucket +
                 ", s3Prefix=" + s3Prefix +
                 ", resourceInfoFile=" + resourceInfoFile +
