@@ -31,8 +31,10 @@ import org.fcrepo.upgrade.utils.f6.ResourceInfoLogger;
 import org.fcrepo.upgrade.utils.f6.ResourceMigrator;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.transfer.s3.S3TransferManager;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -67,16 +69,42 @@ public class UpgradeManagerFactory {
 
     private static MigrationTaskManager createF6MigrationTaskManager(final Config config,
                                                                      final ResourceInfoLogger infoLogger) {
-        final var migrator = new ResourceMigrator(config, createOcflObjectSessionFactory(config));
+        final var ocflRepo = createOcflRepo(config);
+        if (config.isRequireEmptyOutput()) {
+            try (final var objectIds = ocflRepo.listObjectIds()) {
+                final var existing = objectIds.findFirst();
+                if (existing.isPresent()) {
+                    ocflRepo.close();
+                    throw new IllegalStateException("The OCFL storage root is not empty: it holds " + existing.get()
+                            + ". Resources that are already there would be skipped, not migrated again.");
+                }
+            }
+        }
+        final var migrator = new ResourceMigrator(config, createOcflObjectSessionFactory(config, ocflRepo), ocflRepo);
         return new MigrationTaskManager(config.getThreads(), migrator, infoLogger);
     }
 
     @VisibleForTesting
     public static OcflObjectSessionFactory createOcflObjectSessionFactory(final Config config) {
+        return createOcflObjectSessionFactory(config, createOcflRepo(config));
+    }
+
+    @VisibleForTesting
+    public static MutableOcflRepository createOcflRepo(final Config config) {
         try {
             final var output = config.getOutputDir().toPath().resolve("data");
             final var ocflRoot = Files.createDirectories(output.resolve("ocfl-root"));
             final var work = Files.createDirectories(output.resolve("ocfl-temp"));
+            return createOcflRepo(config, ocflRoot, work);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static OcflObjectSessionFactory createOcflObjectSessionFactory(final Config config,
+                                                                           final MutableOcflRepository ocflRepo) {
+        try {
+            final var output = config.getOutputDir().toPath().resolve("data");
             final var staging = Files.createDirectories(output.resolve("staging"));
 
             final var objectMapper = new ObjectMapper()
@@ -94,7 +122,7 @@ public class UpgradeManagerFactory {
                     .expireAfterAccess(Duration.ofMinutes(10))
                     .build();
 
-            return new DefaultOcflObjectSessionFactory(createOcflRepo(config, ocflRoot, work),
+            return new DefaultOcflObjectSessionFactory(ocflRepo,
                     staging,
                     objectMapper,
                     new CaffeineCache<>(headersCache),
@@ -119,9 +147,12 @@ public class UpgradeManagerFactory {
         final OcflStorage storage;
 
         if (config.isWriteToS3()) {
+            final var s3Client = s3Client(config);
             storage = OcflStorageBuilder.builder()
                                         .cloud(OcflS3Client.builder()
-                            .s3Client(s3Client(config))
+                            .s3Client(s3Client)
+                            // ocfl-java 2 uploads and downloads files through a transfer manager, and requires one
+                            .transferManager(S3TransferManager.builder().s3Client(s3Client).build())
                             .bucket(config.getS3Bucket())
                             .repoPrefix(config.getS3Prefix())
                             .build())
@@ -144,8 +175,17 @@ public class UpgradeManagerFactory {
     }
 
     private static S3AsyncClient s3Client(final Config config) {
+        // ocfl-java uploads every file of a new OCFL version at once, and the client uploads a large file in
+        // parts, also at once: one archival group of large files can ask for far more connections than the
+        // SDK's default 50. Requests beyond the limit wait for a connection; with the SDK's default 10 second
+        // wait, they failed instead, and took the whole archival group with them.
+        final var httpClient = NettyNioAsyncHttpClient.builder()
+                .maxConcurrency(config.getS3MaxConnections())
+                .connectionAcquisitionTimeout(Duration.ofSeconds(config.getS3ConnectionAcquisitionTimeoutSeconds()))
+                .maxPendingConnectionAcquires(1_000_000);
+
         // multipartEnabled lets the client use UploadPartCopy for objects over the 5GB CopyObject limit
-        final var builder = S3AsyncClient.builder().multipartEnabled(true);
+        final var builder = S3AsyncClient.builder().multipartEnabled(true).httpClientBuilder(httpClient);
 
         if (StringUtils.isNotBlank(config.getS3Region())) {
             builder.region(Region.of(config.getS3Region()));
